@@ -116,7 +116,6 @@ func (l *loop) execOne(use llm.ContentBlock, emitProgress func(tool.ProgressInfo
 		Emit:           emitProgress,
 		OutputDir:      l.in.ToolOutputDir,
 		MaxOutputChars: l.in.MaxToolOutputChars,
-		Tasks:          l.in.Tasks,
 		Env:            l.in.BashEnv,
 	}
 	// Framing adds bytes after the cap; hold them back from the head budget

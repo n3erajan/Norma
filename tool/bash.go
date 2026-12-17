@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"regexp"
+	"runtime"
 	"strings"
 	"time"
 
@@ -24,12 +26,9 @@ var catastrophicBash = []*regexp.Regexp{
 	regexp.MustCompile(`\bdd\b[^\n]*\bof=/dev/(sd|nvme|hd)`),                                       // overwrite a disk
 }
 
-// disallowedAutoBackground lists commands that must never be silently moved to
-// the background on timeout.
-var disallowedAutoBackground = []string{"sleep"}
-
-// NewBash builds the Bash tool: run a shell command with a timeout, optionally in
-// the background.
+// NewBash builds the Bash tool: run a shell command in the foreground with a
+// timeout. There is no background execution in this SDK: hosts that need
+// long-running work must run it through their own sandbox/task machinery.
 func NewBash() CoreTool {
 	props := map[string]any{
 		"command":    map[string]any{"type": "string", "description": "The shell command to execute."},
@@ -37,13 +36,6 @@ func NewBash() CoreTool {
 	}
 	desc := "Executes a shell command in the working directory and returns combined stdout and stderr. Use for running tests, builds, package managers, and git. Prefer the dedicated file tools for file work."
 	prompt := "The command runs through the shell, so you are not limited to one command: chain steps with && or ;, use pipes, and pass multi-line scripts or heredocs. For anything beyond a simple one-liner — loops, parsing, string/JSON handling, HTTP logic, computation — prefer writing a short script (Python, Node, shell, etc.) and executing it (e.g. via a heredoc or by writing a file then running it) rather than forcing everything into a single command. A timeout (default 120s, max 600s) applies. Avoid commands needing interactive input."
-	if !BackgroundTasksDisabled() {
-		props["run_in_background"] = map[string]any{
-			"type":        "boolean",
-			"description": "Run in the background and return immediately; read its output later with TaskOutput or Read, and you are notified when it completes. A foreground command that exceeds its timeout is also moved to the background automatically.",
-		}
-		desc += " Set run_in_background to return immediately and read the output later."
-	}
 	return Build(Spec{
 		Name:        "Bash",
 		Description: desc,
@@ -73,9 +65,8 @@ func bashPermissions(_ context.Context, input json.RawMessage, _ permission.Cont
 
 func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Result, error) {
 	var in struct {
-		Command         string `json:"command"`
-		TimeoutMS       int    `json:"timeout_ms"`
-		RunInBackground bool   `json:"run_in_background"`
+		Command   string `json:"command"`
+		TimeoutMS int    `json:"timeout_ms"`
 	}
 	if err := json.Unmarshal(input, &in); err != nil {
 		return Result{}, err
@@ -90,68 +81,11 @@ func runBash(ctx context.Context, input json.RawMessage, tc *ToolContext) (Resul
 			timeout = 600 * time.Second
 		}
 	}
-
-	// Background-capable path: requires a task manager on the context.
-	if tc != nil && tc.Tasks != nil && !BackgroundTasksDisabled() {
-		return runBashManaged(ctx, tc, in.Command, timeout, in.RunInBackground)
-	}
-	// Fallback: synchronous execution (unchanged legacy behavior).
 	return runBashSync(ctx, tc, in.Command, timeout)
 }
 
-// runBashManaged runs the command through the task manager, supporting explicit
-// background launch and timeout auto-backgrounding.
-func runBashManaged(ctx context.Context, tc *ToolContext, command string, timeout time.Duration, explicitBG bool) (Result, error) {
-	spec := SpawnSpec{Command: command, Kind: KindBash, WorkingDir: tc.WorkingDir, Description: short(command), Env: tc.Env}
-
-	if explicitBG {
-		t, err := tc.Tasks.Spawn(spec)
-		if err != nil {
-			return Errorf("Error: failed to start background command: " + err.Error()), nil
-		}
-		tc.Tasks.Background(t.ID)
-		return Text(fmt.Sprintf(
-			"Running in background as %s. Output file: %s\nUse TaskOutput{task_id:%q} or Read to read its output; you are notified when it completes.",
-			t.ID, t.OutputPath, t.ID)), nil
-	}
-
-	t, finished, output, err := tc.Tasks.RunForeground(ctx, spec, timeout)
-	if err != nil {
-		if t != nil {
-			tc.Tasks.Forget(t.ID)
-		}
-		return Errorf("Error: " + err.Error()), nil
-	}
-	if finished {
-		info, _ := tc.Tasks.Get(t.ID)
-		tc.Tasks.Forget(t.ID)
-		if info.Status == TaskFailed {
-			if strings.TrimSpace(output) == "" {
-				output = "(no output)"
-			}
-			return Errorf(fmt.Sprintf("%s\n\n[exit code %d]", Capture(tc, output), info.ExitCode)), nil
-		}
-		if strings.TrimSpace(output) == "" {
-			output = "(command produced no output)"
-		}
-		return Text(Capture(tc, output)), nil
-	}
-
-	// Timed out while still running.
-	if autoBackgroundAllowed(command) {
-		tc.Tasks.Background(t.ID)
-		return Text(fmt.Sprintf(
-			"Command still running after %s; moved to background as %s. Output file: %s\nUse TaskOutput{task_id:%q} to read its output; you are notified when it completes.",
-			timeout, t.ID, t.OutputPath, t.ID)), nil
-	}
-	out, _ := tc.Tasks.Output(t.ID, 0)
-	tc.Tasks.Kill(t.ID)
-	tc.Tasks.Forget(t.ID)
-	return Errorf(Capture(tc, out) + fmt.Sprintf("\n\n[command timed out after %s]", timeout)), nil
-}
-
-// runBashSync is the original blocking implementation, used when no task manager
-// is available (background execution disabled).
+// runBashSync is the blocking implementation: the command runs in the foreground
+// and is killed when the timeout or the caller's context ends.
 func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout time.Duration) (Result, error) {
 	cctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -189,21 +123,81 @@ func runBashSync(ctx context.Context, tc *ToolContext, command string, timeout t
 	return Text(out), nil
 }
 
-// autoBackgroundAllowed reports whether a timed-out command may be moved to the
-// background instead of being killed.
-func autoBackgroundAllowed(command string) bool {
-	fields := strings.Fields(command)
-	if len(fields) == 0 {
-		return false
-	}
-	base := fields[0]
-	if i := strings.LastIndexAny(base, "/\\"); i >= 0 {
-		base = base[i+1:]
-	}
-	for _, d := range disallowedAutoBackground {
-		if base == d {
-			return false
+// nonInteractiveEnv are defaults every spawned shell gets, whether or not the
+// host passes any env of its own: a pager must never block a non-interactive
+// shell waiting for a terminal nobody is watching, and Debian package frontends
+// must never prompt. These deliberately override values inherited from the
+// agent's own process — an operator who exports PAGER=less for their shell would
+// otherwise hand every child a pager that hangs. A host that names the same key
+// explicitly still wins (see withEnv).
+var nonInteractiveEnv = []string{
+	"PAGER=cat",
+	"GIT_PAGER=cat",
+	"SYSTEMD_PAGER=cat",
+	"DEBIAN_FRONTEND=noninteractive",
+}
+
+// withEnv builds the child environment, in precedence order:
+//
+//	process environment  <  nonInteractiveEnv defaults  <  the host's extra vars
+//
+// Each layer is applied by DROPPING the earlier entry for that key rather than
+// appending a duplicate. os/exec's own dedup would resolve duplicates in favour
+// of the last occurrence, so appending alone would work for a child it spawns;
+// dropping makes the slice correct on its own terms, so it also reads correctly
+// anywhere it is inspected, logged, or handed to something that does not dedup.
+// (mcp/stdio.go relies on exec's last-wins dedup and is fine as it is.)
+//
+// The result is never nil — the defaults always apply.
+func withEnv(extra []string) []string {
+	extraKeys := make(map[string]bool, len(extra))
+	for _, kv := range extra {
+		if k := envKey(kv); k != "" {
+			extraKeys[k] = true
 		}
 	}
-	return true
+	drop := make(map[string]bool, len(extraKeys)+len(nonInteractiveEnv))
+	for k := range extraKeys {
+		drop[k] = true
+	}
+	for _, kv := range nonInteractiveEnv {
+		if k := envKey(kv); k != "" && !extraKeys[k] {
+			drop[k] = true
+		}
+	}
+	base := os.Environ()
+	out := make([]string, 0, len(base)+len(nonInteractiveEnv)+len(extra))
+	for _, kv := range base {
+		if k := envKey(kv); k != "" && drop[k] {
+			continue
+		}
+		out = append(out, kv)
+	}
+	for _, kv := range nonInteractiveEnv {
+		if k := envKey(kv); k != "" && extraKeys[k] {
+			continue // host override wins
+		}
+		out = append(out, kv)
+	}
+	return append(out, extra...)
+}
+
+// envKey extracts the KEY of a "KEY=value" entry ("" when malformed).
+func envKey(kv string) string {
+	if i := strings.IndexByte(kv, '='); i > 0 {
+		return kv[:i]
+	}
+	return ""
+}
+
+// shellCmd returns the platform shell and the argument flags that precede the
+// command string. On Windows it uses PowerShell with -NoProfile -NonInteractive
+// (the command is passed to -Command) so a user profile can't inject banners or
+// prompts and an interactive prompt can't hang an unattended run. Elsewhere it
+// uses `bash -c`.
+func shellCmd() (string, []string) {
+	if runtime.GOOS == "windows" {
+		return "powershell", []string{"-NoProfile", "-NonInteractive", "-Command"}
+	}
+	return "bash", []string{"-c"}
 }

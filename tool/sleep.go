@@ -7,17 +7,15 @@ import (
 	"time"
 )
 
-// NewSleep returns a tool that waits N seconds, interruptible via context. It pairs
-// with background task execution: after spawning long-running work (e.g. a Bash
-// command with run_in_background), an agent can sleep, then read partial output with
-// TaskOutput. Part of DefaultTools — every agent gets it.
+// NewSleep returns a tool that waits N seconds, interruptible via context.
+// Part of DefaultTools — every agent gets it.
 //
 // The wait is cancelled the moment ctx is done (pause/stop/timeout), returning
 // promptly rather than blocking out the deadline.
 func NewSleep() CoreTool {
 	return Build(Spec{
 		Name:        "sleep",
-		Description: "Waits for N seconds, then returns. Use to let a backgrounded command make progress before reading its partial output with TaskOutput. Interrupted immediately if the run is paused or stopped.",
+		Description: "Waits for N seconds, then returns. Interrupted immediately if the run is paused or stopped.",
 		Schema: map[string]any{
 			"type": "object",
 			"properties": map[string]any{

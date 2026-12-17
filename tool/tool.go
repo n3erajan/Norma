@@ -33,14 +33,10 @@ type ToolContext struct {
 	OutputDir string
 	// Emit reports progress; may be nil. Safe to call from the tool goroutine.
 	Emit func(ProgressInfo)
-	// Tasks is the background-task manager for this session; may be nil (background
-	// execution disabled). Tools use it to spawn, read, and stop background work.
-	Tasks *Manager
 	// Env holds extra "KEY=VALUE" entries injected into the environment of Bash
-	// subprocesses (both foreground and background). Applied on top of the parent
-	// process environment, so these override inherited values. Used e.g. to route
-	// child-command HTTP through a proxy + trust a CA, without affecting the
-	// agent's own process.
+	// subprocesses. Applied on top of the parent process environment, so these
+	// override inherited values. Used e.g. to route child-command HTTP through
+	// a proxy + trust a CA, without affecting the agent's own process.
 	//
 	// Empty does NOT mean "inherit unchanged": children always get the
 	// non-interactive defaults (PAGER, GIT_PAGER, SYSTEMD_PAGER,

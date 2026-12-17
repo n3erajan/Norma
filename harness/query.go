@@ -59,11 +59,6 @@ type QueryInput struct {
 	// the same nonce. Off by default. Compaction summaries are not framed.
 	UntrustedOutputBoundary bool
 
-	// Tasks, when non-nil, is the background-task manager shared with the tools.
-	// The loop drains its completion notifications into the conversation between
-	// tool turns so the model learns when background work finishes.
-	Tasks *tool.Manager
-
 	// Todos, when non-nil, enables todo system-reminders: when the model hasn't
 	// used TodoWrite for TodoReminderTurnsSinceWrite turns (and it's been at least
 	// TodoReminderTurnsBetweenReminder turns since the last reminder), the current
@@ -75,9 +70,8 @@ type QueryInput struct {
 	TodoReminderTurnsBetweenReminder int
 
 	// BashEnv holds extra "KEY=VALUE" entries injected into Bash subprocess
-	// environments (foreground + background). Empty still applies the
-	// non-interactive defaults (PAGER/GIT_PAGER/SYSTEMD_PAGER/DEBIAN_FRONTEND);
-	// see tool.ToolContext.Env.
+	// environments. Empty still applies the non-interactive defaults
+	// (PAGER/GIT_PAGER/SYSTEMD_PAGER/DEBIAN_FRONTEND); see tool.ToolContext.Env.
 	BashEnv []string
 
 	// Permission policy.
@@ -300,23 +294,6 @@ func (l *loop) record(m llm.Message, u llm.Usage) {
 	}
 }
 
-// injectTaskNotifications drains completion notifications from the background-task
-// manager and appends them to the conversation as a user message, so the model is
-// told when background work finishes. Returns true if any were injected.
-func (l *loop) injectTaskNotifications() bool {
-	if l.in.Tasks == nil {
-		return false
-	}
-	notes := l.in.Tasks.DrainNotifications()
-	if len(notes) == 0 {
-		return false
-	}
-	msg := llm.UserText(RenderNotifications(notes, l.in.UntrustedOutputBoundary))
-	l.messages = append(l.messages, msg)
-	l.record(msg, llm.Usage{})
-	return true
-}
-
 // recordNewBoundary persists a boundary that compaction just inserted (detected
 // by a rise in the boundary-marker count). It writes the post-boundary working
 // set — the boundary marker, the summary, and the kept recent tail — as durable
@@ -510,12 +487,6 @@ func (l *loop) run() {
 				}
 			}
 			l.stopHookActive = false
-			// Surface any background-task completions before ending the turn; if any
-			// landed, take another turn so the model can react to them.
-			if l.injectTaskNotifications() {
-				l.lastContinue = ContinueTaskNotification
-				continue
-			}
 			// Token budget: nudge to keep working until ~90% / diminishing returns.
 			if l.in.TokenBudget > 0 && l.checkBudgetContinue() {
 				l.lastContinue = ContinueTokenBudget
@@ -537,9 +508,6 @@ func (l *loop) run() {
 			l.messages = append(l.messages, em)
 			l.record(em, llm.Usage{})
 		}
-		// Surface any background-task completions that landed during this turn so
-		// the next model round sees them alongside the tool results.
-		l.injectTaskNotifications()
 		// Parent-ctx cancellation (pause / planner kill / shutdown) → real abort, no wrap-up.
 		if l.ctx.Err() != nil {
 			l.finish(ReasonAbortedTools, l.ctx.Err(), "")

@@ -196,9 +196,9 @@ type Options struct {
 	UntrustedOutputBoundary bool
 
 	// BashEnv holds extra "KEY=VALUE" entries injected into the environment of
-	// Bash subprocesses (foreground + background), overriding inherited values.
-	// The agent's own process env is untouched. Used e.g. to route child-command
-	// HTTP through a proxy and trust its CA.
+	// Bash subprocesses, overriding inherited values. The agent's own process
+	// env is untouched. Used e.g. to route child-command HTTP through a proxy
+	// and trust its CA.
 	//
 	// Empty does NOT mean "inherit unchanged": children always get the
 	// non-interactive defaults for PAGER, GIT_PAGER, SYSTEMD_PAGER and
@@ -221,14 +221,6 @@ type Options struct {
 	// EscalateMaxTokens retries a max_tokens truncation with a raised output cap
 	// before falling back to resume-recovery.
 	EscalateMaxTokens bool
-
-	// DisableBackgroundTasks, when true, prevents the SDK from injecting the
-	// background-task management tools (TaskOutput, TaskStop, TaskList, Monitor)
-	// into this session's registry. Use for focused single-purpose agents (e.g.
-	// goal decomposers, structured-output callers) that should only see the tools
-	// explicitly provided in Options.Tools. The global AGENT_CORE_DISABLE_BACKGROUND_TASKS
-	// env var disables them for every session; this field is the per-session equivalent.
-	DisableBackgroundTasks bool
 
 	// NonStreaming runs every model call as a single non-streaming request
 	// (Provider.Complete) instead of a token stream. The host still receives the
@@ -276,7 +268,6 @@ type Session struct {
 	sessionID string
 	store     *transcript.Store
 	writer    *transcript.Writer
-	tasks     *tool.Manager
 	unlock    *tool.UnlockSet // deferred-tool call gate (nil when no deferred tools)
 }
 
@@ -334,20 +325,11 @@ func NewSession(opts Options) *Session {
 	if opts.AskUser != nil {
 		tools = append(tools, tool.NewAskUserQuestion(opts.AskUser))
 	}
-	// A session id is always needed (it names the background-task temp dir, and
-	// the transcript file when persistence is on).
+	// SessionID names the transcript file when persistence is on; a fresh one is
+	// generated when empty.
 	s.sessionID = opts.SessionID
 	if s.sessionID == "" {
 		s.sessionID = transcript.NewSessionID()
-	}
-	// Background task execution: a per-session manager plus the tools that read and
-	// control it. Disabled by the global AGENT_CORE_DISABLE_BACKGROUND_TASKS env var
-	// or by setting Options.DisableBackgroundTasks for this session only.
-	if !tool.BackgroundTasksDisabled() && !opts.DisableBackgroundTasks {
-		if mgr, err := tool.NewManager(s.sessionID); err == nil {
-			s.tasks = mgr
-			tools = append(tools, tool.NewTaskOutput(), tool.NewTaskStop(), tool.NewTaskList(), tool.NewMonitor())
-		}
 	}
 	s.registry = tool.NewRegistry(tools...)
 	// Deferred tools: withhold their schemas (harness filters by opts.DeferredTools)
@@ -368,14 +350,9 @@ func NewSession(opts Options) *Session {
 	return s
 }
 
-// Close releases session resources, killing any background tasks and removing
-// their temporary output directory. Safe to call multiple times. Hosts running a
-// long-lived Session should defer Close; Run does so automatically.
+// Close releases session resources. Safe to call multiple times. Hosts running
+// a long-lived Session should defer Close; Run does so automatically.
 func (s *Session) Close() error {
-	if s.tasks != nil {
-		s.tasks.Cleanup()
-		s.tasks = nil
-	}
 	return nil
 }
 
@@ -511,19 +488,6 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 			input = input + "\n\n" + extra
 		}
 	}
-	// Surface any background-task completions that landed since the previous turn
-	// returned, before the new user message.
-	if s.tasks != nil {
-		if notes := s.tasks.DrainNotifications(); len(notes) > 0 {
-			// Same rendering as the harness loop. With the boundary on, the block is
-			// framed here, before Query, and Query's system note explains the frame.
-			nm := llm.UserText(harness.RenderNotifications(notes, s.opts.UntrustedOutputBoundary))
-			s.messages = append(s.messages, nm)
-			if s.writer != nil {
-				s.writer.RecordMessage(nm, llm.Usage{})
-			}
-		}
-	}
 	userMsg := llm.UserText(input)
 	s.messages = append(s.messages, userMsg)
 	if s.writer != nil {
@@ -553,7 +517,6 @@ func (s *Session) Prompt(ctx context.Context, input string) iter.Seq2[harness.Ev
 		ToolOutputDir:           s.opts.ToolOutputDir,
 		MaxToolOutputChars:      s.opts.MaxToolOutputChars,
 		UntrustedOutputBoundary: s.opts.UntrustedOutputBoundary,
-		Tasks:                   s.tasks,
 		BashEnv:                 s.opts.BashEnv,
 		PermissionMode:          s.opts.PermissionMode,
 		Allowed:                 s.opts.AllowedTools,

@@ -30,7 +30,6 @@ func TestWebFetchOptionsPassedThrough(t *testing.T) {
 	call := func(opts Options) tool.Result {
 		t.Helper()
 		opts.EnableWebFetch = true
-		opts.DisableBackgroundTasks = true
 		s := NewSession(opts)
 		defer s.Close()
 		wf, ok := s.registry.Get("WebFetch")

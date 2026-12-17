@@ -59,7 +59,6 @@ const (
 	ContinueMaxOutputTokensRecovery ContinueReason = "max_output_tokens_recovery"
 	ContinueStopHookBlocking        ContinueReason = "stop_hook_blocking"
 	ContinueTokenBudget             ContinueReason = "token_budget_continuation"
-	ContinueTaskNotification        ContinueReason = "task_notification"
 )
 
 // Terminal is the final state of a Query, delivered as the KindResult event.
